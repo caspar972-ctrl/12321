@@ -1,18 +1,39 @@
+
 import feedparser
 import requests
 import json
 import os
-from datetime import datetime, timezone
-from pathlib import Path
+import re
+import time
+import hashlib
+import logging
 import socket
 
-# Timeout for feeds (sekunder)
-socket.setdefaulttimeout(12)
+from datetime import datetime, timezone
+from pathlib import Path
+from email.utils import parsedate_to_datetime
 
+socket.setdefaulttimeout(15)
+
+# CONFIG
 DISCORD_WEBHOOK = os.getenv("DISCORD_WEBHOOK_URL")
-STATE_FILE = Path("state/seen.json")
+X_BEARER_TOKEN = os.getenv("X_BEARER_TOKEN")
 
-# Kun de mest stabile og relevante feeds
+STATE_FILE = Path("state/seen.json")
+MAX_POSTS_PER_RUN = 12
+MAX_ENTRIES_PER_FEED = 25
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s"
+)
+
+SESSION = requests.Session()
+SESSION.headers.update({
+    "User-Agent": "CyberSecurityNewsBot/2.0"
+})
+
+# RSS FEEDS
 FEEDS = [
     "https://feeds.feedburner.com/TheHackersNews",
     "https://www.bleepingcomputer.com/feed/",
@@ -34,126 +55,388 @@ FEEDS = [
     "https://securelist.com/feed/",
     "https://nakedsecurity.sophos.com/feed/",
     "https://thedfirreport.com/feed/",
-    # Google News (breaking)
-    "https://news.google.com/rss/search?q=%22data+breach%22+OR+hacked+OR+ransomware&hl=en-US&gl=US&ceid=US:en",
-    "https://news.google.com/rss/search?q=hack+OR+%22cyber+attack%22+OR+%22security+breach%22&hl=en-US&gl=US&ceid=US:en",
+
+    # Google News
+    "https://news.google.com/rss/search?q=%22data+breach%22+OR+ransomware&hl=en-US&gl=US&ceid=US:en",
+    "https://news.google.com/rss/search?q=hack+OR+hacked+OR+cyberattack&hl=en-US&gl=US&ceid=US:en",
+    "https://news.google.com/rss/search?q=zero-day+OR+%22actively+exploited%22&hl=en-US&gl=US&ceid=US:en",
+    "https://news.google.com/rss/search?q=cybersecurity+incident+OR+data+leak&hl=en-US&gl=US&ceid=US:en",
 ]
 
+# KEYWORDS
 KEYWORDS = [
     "hack", "hacked", "hacker", "hackers",
     "breach", "breached", "data breach",
     "ransomware", "ransom",
-    "exploit", "zero-day", "0-day", "zeroday",
-    "data leak", "leaked", "leak",
+    "exploit", "zero-day", "zero day",
+    "0-day", "zeroday",
+    "data leak", "data leaked",
     "compromised", "intrusion",
     "malware", "phishing",
-    "cyber attack", "cyberattack", "attacked"
+    "cyber attack", "cyberattack",
+    "security breach", "security incident",
+    "actively exploited", "vulnerability",
+    "critical vulnerability",
+    "apt group", "backdoor",
+    "botnet", "infostealer",
+    "credential theft", "ddos",
+    "supply chain attack"
 ]
 
-MAX_POSTS_PER_RUN = 12
+CRITICAL_KEYWORDS = [
+    "zero-day", "zero day", "0-day",
+    "actively exploited", "mass exploitation",
+    "ransomware attack", "major data breach",
+    "massive data leak", "critical vulnerability",
+    "government hacked", "hospital hacked"
+]
 
+HIGH_KEYWORDS = [
+    "ransomware", "data breach", "data leak",
+    "exploit", "malware", "apt group",
+    "backdoor", "botnet", "intrusion",
+    "cyberattack", "credential theft"
+]
+
+
+# STATE MANAGEMENT
 def load_seen():
-    if STATE_FILE.exists():
+    if not STATE_FILE.exists():
+        return set()
+
+    try:
         with open(STATE_FILE, "r", encoding="utf-8") as f:
-            return set(json.load(f))
-    return set()
+            data = json.load(f)
+
+        if isinstance(data, dict):
+            data = data.get("seen", [])
+
+        return set(data)
+
+    except Exception as e:
+        logging.error("State load error: %s", e)
+        return set()
+
 
 def save_seen(seen):
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    seen_list = list(seen)[-2500:]
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(seen_list, f, indent=2)
 
-def matches_keywords(title: str) -> bool:
-    title_lower = title.lower()
-    return any(kw in title_lower for kw in KEYWORDS)
+    temp = STATE_FILE.with_suffix(".tmp")
 
-def post_to_discord(title: str, link: str, source: str, published: str = None):
-    embed = {
-        "title": title[:256],
-        "url": link,
-        "color": 0xE74C3C,
-        "footer": {"text": source},
-    }
-    if published:
-        embed["timestamp"] = published
+    with open(temp, "w", encoding="utf-8") as f:
+        json.dump(list(seen)[-3000:], f, indent=2)
 
-    payload = {
-        "content": "🚨 **Hack / Breach News**",
-        "embeds": [embed]
-    }
+    temp.replace(STATE_FILE)
+
+
+def make_id(value):
+    return hashlib.sha256(
+        str(value).encode("utf-8")
+    ).hexdigest()
+
+
+# TEXT FILTERING
+def clean_text(text):
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"\s+", " ", text)
+    return text.strip()
+
+
+def matches_keywords(title, summary=""):
+    text = (title + " " + summary).lower()
+    return any(word in text for word in KEYWORDS)
+
+
+def get_priority(text):
+    text = text.lower()
+
+    if any(word in text for word in CRITICAL_KEYWORDS):
+        return "CRITICAL", 0xE74C3C, 3
+
+    if any(word in text for word in HIGH_KEYWORDS):
+        return "HIGH", 0xE67E22, 2
+
+    return "NORMAL", 0x3498DB, 1
+
+
+def get_published(entry):
+    for field in ("published", "updated"):
+        value = entry.get(field)
+
+        if value:
+            try:
+                dt = parsedate_to_datetime(value)
+
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+
+                return dt.astimezone(timezone.utc).isoformat()
+            except Exception:
+                pass
+
+    for field in ("published_parsed", "updated_parsed"):
+        value = entry.get(field)
+
+        if value:
+            try:
+                dt = datetime(*value[:6], tzinfo=timezone.utc)
+                return dt.isoformat()
+            except Exception:
+                pass
+
+    return None
+
+
+def get_timestamp(published):
+    if not published:
+        return 0
 
     try:
-        r = requests.post(DISCORD_WEBHOOK, json=payload, timeout=10)
-        r.raise_for_status()
-        print(f"Posted: {title}")
-    except Exception as e:
-        print(f"Failed to post: {e}")
+        return datetime.fromisoformat(
+            published.replace("Z", "+00:00")
+        ).timestamp()
+    except Exception:
+        return 0
 
-def main():
-    if not DISCORD_WEBHOOK:
-        print("ERROR: DISCORD_WEBHOOK_URL mangler")
-        return
 
-    seen = load_seen()
+# RSS FETCHER
+def fetch_feeds(seen):
     new_items = []
 
-    print(f"Checking {len(FEEDS)} feeds...")
+    logging.info("Checking %s feeds", len(FEEDS))
 
     for feed_url in FEEDS:
         try:
-            print(f"  → {feed_url}")
-            feed = feedparser.parse(feed_url)
-            source = feed.feed.get("title", feed_url.split("/")[2] if "//" in feed_url else feed_url)
+            logging.info("Checking: %s", feed_url)
 
-            for entry in feed.entries[:15]:
-                title = entry.get("title", "").strip()
+            response = SESSION.get(feed_url, timeout=15)
+            response.raise_for_status()
+
+            feed = feedparser.parse(response.content)
+
+            source = feed.feed.get(
+                "title",
+                feed_url.split("/")[2]
+            )
+
+            for entry in feed.entries[:MAX_ENTRIES_PER_FEED]:
+
+                title = clean_text(entry.get("title", ""))
                 link = entry.get("link", "").strip()
-                guid = entry.get("id") or entry.get("guid") or link
 
-                if not title or not link or guid in seen:
+                summary = clean_text(
+                    entry.get("summary", "")
+                    or entry.get("description", "")
+                )
+
+                if not title or not link:
                     continue
 
-                if matches_keywords(title):
-                    published = None
-                    if hasattr(entry, "published_parsed") and entry.published_parsed:
-                        try:
-                            dt = datetime(*entry.published_parsed[:6], tzinfo=timezone.utc)
-                            published = dt.isoformat()
-                        except Exception:
-                            pass
+                item_id = make_id(link)
 
-                    new_items.append({
-                        "guid": guid,
-                        "title": title,
-                        "link": link,
-                        "source": source,
-                        "published": published
-                    })
+                if item_id in seen:
+                    continue
+
+                if not matches_keywords(title, summary):
+                    continue
+
+                priority, color, rank = get_priority(
+                    title + " " + summary
+                )
+
+                published = get_published(entry)
+
+                new_items.append({
+                    "id": item_id,
+                    "title": title,
+                    "link": link,
+                    "source": source,
+                    "summary": summary[:400],
+                    "published": published,
+                    "timestamp": get_timestamp(published),
+                    "priority": priority,
+                    "rank": rank,
+                    "color": color
+                })
+
         except Exception as e:
-            print(f"  ⚠️ Skipped: {e}")
+            logging.warning("Feed skipped: %s | %s", feed_url, e)
 
-    # Fjern dubletter
-    unique = {item["guid"]: item for item in new_items}
-    new_items = list(unique.values())[:MAX_POSTS_PER_RUN]
+    return new_items
 
-    if not new_items:
-        print("No new relevant news found.")
+
+# X / TWITTER API (OPTIONAL)
+def fetch_x(seen):
+    if not X_BEARER_TOKEN:
+        logging.info("X API disabled")
+        return []
+
+    query = (
+        '("ransomware" OR "data breach" OR hacked '
+        'OR exploit OR "zero-day" OR cyberattack '
+        'OR "security breach" OR "data leak") '
+        '-is:retweet lang:en'
+    )
+
+    url = "https://api.x.com/2/tweets/search/recent"
+
+    headers = {
+        "Authorization": f"Bearer {X_BEARER_TOKEN}"
+    }
+
+    params = {
+        "query": query,
+        "max_results": 100,
+        "tweet.fields": "created_at,author_id"
+    }
+
+    items = []
+
+    try:
+        response = SESSION.get(
+            url,
+            headers=headers,
+            params=params,
+            timeout=15
+        )
+        response.raise_for_status()
+
+        for tweet in response.json().get("data", []):
+            tweet_id = tweet["id"]
+            text = tweet.get("text", "").strip()
+
+            item_id = make_id("x:" + tweet_id)
+
+            if item_id in seen or not matches_keywords(text):
+                continue
+
+            priority, color, rank = get_priority(text)
+            published = tweet.get("created_at")
+
+            items.append({
+                "id": item_id,
+                "title": text[:250],
+                "link": f"https://x.com/i/web/status/{tweet_id}",
+                "source": "X / Twitter",
+                "summary": "",
+                "published": published,
+                "timestamp": get_timestamp(published),
+                "priority": priority,
+                "rank": rank,
+                "color": color
+            })
+
+    except Exception as e:
+        logging.error("X API error: %s", e)
+
+    return items
+
+
+# DISCORD WEBHOOK
+def post_to_discord(item):
+    if not DISCORD_WEBHOOK:
+        logging.error("Discord webhook missing")
+        return False
+
+    embed = {
+        "title": item["title"][:256],
+        "url": item["link"],
+        "color": item["color"],
+        "fields": [
+            {
+                "name": "📰 Source",
+                "value": item["source"][:100],
+                "inline": True
+            },
+            {
+                "name": "🚨 Priority",
+                "value": item["priority"],
+                "inline": True
+            }
+        ],
+        "footer": {
+            "text": "Cyber Threat Intelligence | Breaking News"
+        }
+    }
+
+    if item["summary"]:
+        embed["description"] = item["summary"][:400]
+
+    if item["published"]:
+        embed["timestamp"] = item["published"]
+
+    payload = {
+        "content": "🚨 **CYBERSECURITY BREAKING NEWS**",
+        "embeds": [embed],
+        "allowed_mentions": {"parse": []}
+    }
+
+    try:
+        response = SESSION.post(
+            DISCORD_WEBHOOK,
+            json=payload,
+            timeout=15
+        )
+
+        response.raise_for_status()
+
+        logging.info("Posted: %s", item["title"])
+        return True
+
+    except Exception as e:
+        logging.error("Discord posting failed: %s", e)
+        return False
+
+
+# MAIN
+def main():
+    if not DISCORD_WEBHOOK:
+        logging.error("DISCORD_WEBHOOK_URL missing")
         return
 
-    print(f"Found {len(new_items)} new items. Posting...")
+    seen = load_seen()
+
+    logging.info("Starting Cyber News Monitor")
+
+    new_items = fetch_feeds(seen)
+    new_items.extend(fetch_x(seen))
+
+    # Remove duplicates
+    unique = {}
 
     for item in new_items:
-        post_to_discord(
-            title=item["title"],
-            link=item["link"],
-            source=item["source"],
-            published=item["published"]
-        )
-        seen.add(item["guid"])
+        unique[item["id"]] = item
 
-    save_seen(seen)
-    print(f"Done. Posted {len(new_items)} news.")
+    new_items = list(unique.values())
+
+    # Critical news first
+    new_items.sort(
+        key=lambda item: (
+            item["rank"],
+            item["timestamp"]
+        ),
+        reverse=True
+    )
+
+    new_items = new_items[:MAX_POSTS_PER_RUN]
+
+    if not new_items:
+        logging.info("No new relevant news")
+        return
+
+    logging.info("Found %s new stories", len(new_items))
+
+    posted = 0
+
+    for item in new_items:
+        if post_to_discord(item):
+            seen.add(item["id"])
+            save_seen(seen)
+            posted += 1
+            time.sleep(1)
+
+    logging.info("Finished. Posted %s stories", posted)
+
 
 if __name__ == "__main__":
     main()
