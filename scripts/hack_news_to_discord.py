@@ -4,10 +4,15 @@ import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+import socket
+
+# Timeout for feeds (sekunder)
+socket.setdefaulttimeout(12)
 
 DISCORD_WEBHOOK = os.getenv("DISCORD_WEBHOOK_URL")
 STATE_FILE = Path("state/seen.json")
 
+# Kun de mest stabile og relevante feeds
 FEEDS = [
     "https://feeds.feedburner.com/TheHackersNews",
     "https://www.bleepingcomputer.com/feed/",
@@ -15,47 +20,23 @@ FEEDS = [
     "https://www.securityweek.com/feed/",
     "https://www.darkreading.com/rss.xml",
     "https://www.theregister.com/security/headlines.atom",
-    "https://www.infosecurity-magazine.com/rss/news/",
     "https://www.hackread.com/feed/",
     "https://cybersecuritynews.com/feed/",
     "https://therecord.media/feed",
     "https://www.cisa.gov/cybersecurity-advisories/all.xml",
-    "https://www.securityaffairs.co/wordpress/feed",
     "https://gbhackers.com/feed/",
     "https://www.cyberscoop.com/feed/",
-    "https://www.zdnet.com/topic/security/rss.xml",
-    "https://www.wired.com/feed/category/security/latest/rss",
     "https://arstechnica.com/security/feed/",
-    "https://www.cybersecuritydive.com/feeds/news/",
-    "https://www.helpnetsecurity.com/feed/",
-    "https://www.scmagazine.com/feed",
     "https://www.databreaches.net/feed/",
-    "https://haveibeenpwned.com/Feed/Title",
     "https://blog.talosintelligence.com/rss/",
     "https://research.checkpoint.com/feed/",
-    "https://www.crowdstrike.com/en-us/blog/feed",
     "https://unit42.paloaltonetworks.com/feed/",
-    "https://www.microsoft.com/en-us/security/blog/feed/",
-    "https://cloudblog.withgoogle.com/topics/threat-intelligence/rss/",
-    "https://www.bitdefender.com/nuxt/api/en-us/rss/labs/",
-    "https://www.malwarebytes.com/blog/feed/",
-    "https://blog.malwarebytes.com/feed/",
     "https://securelist.com/feed/",
     "https://nakedsecurity.sophos.com/feed/",
-    "https://www.darktrace.com/blog/rss.xml",
-    "https://www.fortinet.com/blog/threat-research/rss",
     "https://thedfirreport.com/feed/",
-    "https://www.trustwave.com/en-us/resources/blogs/spiderlabs-blog/rss.xml",
-    "https://www.cybereason.com/blog/rss.xml",
-    "https://cyble.com/feed/",
-    "https://www.recordedfuture.com/feed",
-    "https://www.cisa.gov/cybersecurity-advisories/alerts.xml",
-    "https://www.cisa.gov/news.xml",
-    "https://us-cert.cisa.gov/ncas/current-activity.xml",
-    "https://www.cyber.gov.au/about-us/news/rss",
-    "https://news.google.com/rss/search?q=%22data+breach%22+OR+hacked+OR+ransomware+OR+%22zero-day%22+OR+%22zero+day%22&hl=en-US&gl=US&ceid=US:en",
-    "https://news.google.com/rss/search?q=hack+OR+hacker+OR+%22security+breach%22+OR+%22cyber+attack%22&hl=en-US&gl=US&ceid=US:en",
-    "https://news.google.com/rss/search?q=%22ransomware%22+OR+%22data+leak%22&hl=en-US&gl=US&ceid=US:en",
+    # Google News (breaking)
+    "https://news.google.com/rss/search?q=%22data+breach%22+OR+hacked+OR+ransomware&hl=en-US&gl=US&ceid=US:en",
+    "https://news.google.com/rss/search?q=hack+OR+%22cyber+attack%22+OR+%22security+breach%22&hl=en-US&gl=US&ceid=US:en",
 ]
 
 KEYWORDS = [
@@ -69,7 +50,7 @@ KEYWORDS = [
     "cyber attack", "cyberattack", "attacked"
 ]
 
-MAX_POSTS_PER_RUN = 15
+MAX_POSTS_PER_RUN = 12
 
 def load_seen():
     if STATE_FILE.exists():
@@ -79,7 +60,7 @@ def load_seen():
 
 def save_seen(seen):
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    seen_list = list(seen)[-3000:]
+    seen_list = list(seen)[-2500:]
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(seen_list, f, indent=2)
 
@@ -103,7 +84,7 @@ def post_to_discord(title: str, link: str, source: str, published: str = None):
     }
 
     try:
-        r = requests.post(DISCORD_WEBHOOK, json=payload, timeout=15)
+        r = requests.post(DISCORD_WEBHOOK, json=payload, timeout=10)
         r.raise_for_status()
         print(f"Posted: {title}")
     except Exception as e:
@@ -121,10 +102,11 @@ def main():
 
     for feed_url in FEEDS:
         try:
+            print(f"  → {feed_url}")
             feed = feedparser.parse(feed_url)
             source = feed.feed.get("title", feed_url.split("/")[2] if "//" in feed_url else feed_url)
 
-            for entry in feed.entries[:20]:
+            for entry in feed.entries[:15]:
                 title = entry.get("title", "").strip()
                 link = entry.get("link", "").strip()
                 guid = entry.get("id") or entry.get("guid") or link
@@ -149,15 +131,14 @@ def main():
                         "published": published
                     })
         except Exception as e:
-            print(f"Error on feed {feed_url}: {e}")
+            print(f"  ⚠️ Skipped: {e}")
 
-    unique = {}
-    for item in new_items:
-        unique[item["guid"]] = item
+    # Fjern dubletter
+    unique = {item["guid"]: item for item in new_items}
     new_items = list(unique.values())[:MAX_POSTS_PER_RUN]
 
     if not new_items:
-        print("No new relevant news.")
+        print("No new relevant news found.")
         return
 
     print(f"Found {len(new_items)} new items. Posting...")
